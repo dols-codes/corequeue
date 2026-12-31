@@ -1,0 +1,22 @@
+# A tag such as v1.0.0 makes a draft release with the download. Nobody sees it
+# until you publish it on GitHub's Releases page.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: ${{ !github.event.repository.private }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version in corequeue
+        run: test "$(./corequeue --version)" = "corequeue ${GITHUB_REF_NAME#v}"
+      - run: sh test.sh
+      - run: sh release.sh
+      - run: gh release create "$GITHUB_REF_NAME" build/corequeue.tar.gz --draft --verify-tag --title "CoreQueue ${GITHUB_REF_NAME#v}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

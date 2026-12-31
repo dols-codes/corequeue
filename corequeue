@@ -1,0 +1,1631 @@
+#!/usr/bin/perl
+# corequeue: heavy development jobs (browser tests, big builds and checks) from
+# every project on a computer take turns, so together they use a set number of
+# cores (the budget) instead of all running at once.
+#
+#   corequeue take <what> --pid <pid[,pid]> [--dir <folder>] [--alone]   wait for a slot
+#   corequeue run <what> [--dir <folder>] [--alone] -- <command...>      the same, around a command
+#   corequeue lock <name> <what> --pid <pid[,pid]> [--dir <folder>]   hold a lock only one job can
+#   corequeue next <job>    a waiting job goes to the top of the line, and nothing starts before it
+#   corequeue back <job>    back to the place it had
+#   corequeue before <job> <other job>    a waiting job goes right before another one
+#   corequeue last <job>    a waiting job goes to the end of the line
+#   corequeue hold <job>    a waiting job lets all others go first, until
+#   corequeue resume <job>  it gets its place back
+#   corequeue stop <job>    ends a running job, or takes a waiting one out of the line
+#   corequeue allow <job>   a stopped job may be started again
+#   corequeue status    the queue now, and the top CPU users
+#   corequeue list      the running jobs: "name (what)", a tab, the folder
+#   corequeue count     how many jobs run now
+#   corequeue idle      how much of the CPU is idle, in percent
+#   corequeue costs     the cores each job is expected to use, and why
+#   corequeue config    the settings in use
+#   corequeue set <setting> <value>    change one, e.g. set budget 6
+#   corequeue unset <setting>          back to its default
+#
+# `take` returns when it is the job's turn. The slot stays taken until one of
+# the pids ends, so a crashed job frees it by itself. It prints key=value lines;
+# ignore keys you don't know, as more may come:
+#   waited=<seconds>   how long it waited
+#   cores=<n>          the cores it may use: size the job to fit
+# Its messages go to stderr. Exit status: 0 go ahead, 130 stopped while
+# waiting, anything else: the queue is broken, so go ahead without it.
+#
+# A job started by one that holds a slot must not wait for a second: set
+# COREQUEUE_HELD=1 for what you start (`run` does), and `take` returns at once.
+# COREQUEUE=0 skips the queue. Neither affects `lock`, which protects something
+# only one job may touch.
+#
+# --alone is for a measurement that other jobs would distort: the job waits until
+# none runs, and none starts until it ends. While it is first in line nothing
+# goes ahead of it. It only holds back jobs in this queue, no other app.
+#
+# Settings, changed with `set` or in the menu bar app: KEY=VALUE lines in ~/.config/corequeue/config (COREQUEUE_CONFIG
+# names another file), or COREQUEUE_<KEY> in the environment, which wins. Waiting
+# jobs follow a change within a few seconds:
+#   budget         cores all jobs together may use, a number or a percentage of
+#                  the computer's (100%; 0: don't count cores, only slots)
+#   budget_command a command that prints the budget instead, when something else
+#                  decides it; `budget` counts when it fails or prints no number
+#   job_max        the most cores one job gets, also as a percentage (60%)
+#   cost <job> = <cores>   what a job uses, instead of what was measured. <job>
+#                  is written as in `corequeue costs`: cost shop / browser tests = 3
+#   alone <job> = 1   this job always runs alone, as with --alone
+#   squeeze        the first in line starts with less room than it normally uses,
+#                  down to this percentage of it (50; 100: never)
+#   overtake       a smaller job may go ahead of one that doesn't fit yet, until
+#                  that one has waited this many seconds (300; 0: never)
+#   fast           a job that is known to end within this many seconds may start right
+#                  away, one such job at a time (60; 0: never)
+#   measure        seconds between two looks at the CPU a job uses (5; 0: don't)
+#   nice           lower a job's priority to this when it starts, 1 to 20 (10; 0: don't)
+#   slots          jobs at once, whatever their size (6; 3 with budget=0)
+#   dir            the folder with the slot files (~/Library/Caches/corequeue/slots,
+#                  or ~/.cache/corequeue/slots on Linux)
+#   load_limit     while another job runs, a new one waits for the 1-minute load
+#                  average to drop to this (the cores plus a fifth; 0: don't look)
+#   load_wait_max  but at most this many seconds (600)
+#   admit_idle     or until this much of the CPU is idle, in percent (40; 0: off)
+#   admit_gap      seconds between two starts on a busy computer (20)
+#   notify         0: no macOS notifications (1)
+#   notify_after   notify once a job has waited this many seconds (60)
+#   notify_minutes at most one notification in this many minutes (15)
+#   history        days to keep a line about every job in <dir>/history.tsv (30; 0: off)
+#   memory         1: that line also says the most memory the job held (0)
+#   pull_requests  0: the menu bar app doesn't ask `gh` for the pull request of a
+#                  job's branch (1)
+#
+# The budget: each job counts for the cores it normally uses, measured from its
+# earlier runs (`corequeue costs`), or job_max the first time. A job starts when
+# that fits beside the others, and one that runs over counts for what it uses
+# now. The figures are kept per project and job name, for all its worktrees, in
+# <dir>/costs.tsv (delete it to start over). A job that hasn't run for 30 days is
+# forgotten, or for 3 days when it has only one or two figures, and beyond 500 jobs
+# the ones that ran longest ago. Cores set by hand stay. A job that runs alone
+# always starts.
+#
+# The fast lane: a short job shouldn't wait minutes for its turn. One that passed at
+# least 3 times lately (in done.tsv), and in its last 10 runs took longer than `fast`
+# at most once in 10, starts without waiting for its place in line, for cores or for a
+# quiet computer. Only one job does that at a time: the others wait as usual. It
+# gets the cores it normally uses and counts for them, so together the jobs may be
+# over the budget for that moment. It never starts beside a job that runs alone,
+# ahead of one that waits to, or ahead of one somebody put first, nor over `slots`.
+#
+# A job's CPU is that of the process it gave and everything below it (not what
+# detaches itself the moment it starts). Runs under
+# 20 seconds teach little: a job that passed and was never longer counts as
+# small, for 1 core or what it was seen to use (<dir>/short.tsv), instead of the
+# most a job gets. The first longer run replaces that, and until it has, what the
+# job uses while it runs counts, as for any other. A run that got less than job_max and used most of it
+# never lowers a measured figure: it may have wanted more. Compilers run by a shared
+# sccache server count for the jobs waiting on it.
+#
+# The lower priority is for the whole tree below the job's process. It can't be
+# undone, so don't give the pid of a shell you go on working in.
+#
+# `next` and `back` are for a person who wants one job sooner; the menu bar app
+# calls them. <job> is a name as `status` shows it, or a ticket. They only change
+# who starts next: a running job is never touched. The one moved last is first.
+# `before` and `last` give it another place in line, and there the usual rules hold:
+# a smaller job may still go ahead of it.
+#
+# `hold` puts a waiting job behind all others and it doesn't start, not even alone.
+# Its command goes on waiting. A running job can't be held: tests would run out of
+# time and measurements come out wrong.
+#
+# `stop` is for a person too, and refuses to work for a Claude session. A running job
+# gets a TERM signal, with everything below its process, and after 10 seconds a KILL.
+# One whose name says that it releases, installs, updates or pushes something can't be
+# stopped halfway. A waiting one leaves with exit status 130. The same job, started by the same
+# Claude session (or in the same folder, without one), is then refused with 130 until
+# `allow`: a list in <dir>/stopped.tsv. The session is told why: on the job's stderr
+# when that is a file (Claude Code's is), and again when it tries to start the job.
+# No smaller job goes ahead of it, so cores may stay free, but never more than
+# half of what it uses (`squeeze`), unless it runs alone.
+#
+# How it works: slot files in one folder, each held with flock(2) by a small
+# process that lives exactly as long as the job. A lock belongs to an open
+# file, so nothing goes stale. Waiters hold a lock on a ticket in <dir>/queue,
+# first come first served: a ticket's name is the time it joined. To move, a
+# waiter renames its own ticket, after `next` or `back` left it a note in
+# <dir>/queue/.move-<ticket>; the other commands for waiting jobs work the same way. On
+# hold it has a time far ahead, so waiters of any version go first. A running job's
+# holder looks for <dir>/.stop-<id>. A time before 2001 means moved to the top; as that
+# is long ago, waiters of any version let nothing go ahead of it. The holder
+# closes everything it inherited, so it never keeps the job's output open, and the
+# job's own children never inherit the lock. When a job ends, its holder adds a
+# line to <dir>/done.tsv: started, ended (Unix seconds), seconds waited, name,
+# folder, cores used on average, cores given, how it ended, branch, commit and
+# project, which piece of work it was for and, when a person stopped it, its id (the
+# last 200 or so).
+#
+# Which piece of work a job is for is the title of the Claude session that
+# started it: the Claude app tells its sessions their id, and keeps the titles in
+# a file per session. That file isn't documented, so whenever it can't be read
+# the job has no title, and the menu bar app goes by the pull request or branch.
+# Only the title is taken from it. It is the fourth line of a slot or ticket file.
+#
+# <dir>/history.tsv keeps the first eleven for `history` days, for looking back,
+# and four more: the cores the job was expected to use, the seconds it waited
+# for each reason ("cores:120 turn:30") and, with memory=1, the most memory it
+# and everything below it held at one look, in MB, and the piece of work. The reasons: cores (too few
+# free), turn (jobs ahead), hold (somebody held it), slot (too many jobs), load (a busy computer), gap
+# (another just started), alone and quiet (this job, or another, runs alone).
+# Memory comes with the CPU figures, so jobs shorter than `measure` have none.
+#
+# How it ended is what the given pid's exit status says: "passed" (exit status 0), "failed" or
+# "stopped" (by a signal, or 130 or 143, which is how a script reports one).
+# Empty when the system doesn't say: only macOS tells a process that isn't the
+# parent. A waiting job writes what it waits for in <dir>/queue/.why-<ticket>,
+# in plain words, for the menu bar app.
+#
+# While a job waits for the load, it names the biggest CPU users, by app or
+# program name only (never arguments, documents or window titles). When most of
+# the CPU goes to another app, it says so in its output, in the status file and
+# in a notification. An app is named only when it uses at least one full core
+# and more than all the dev jobs together, or at least two cores on its own.
+# The CPU figures average 3 samples a second apart: one `ps` snapshot on macOS
+# is a decaying average. It never stops anything.
+#
+# The load average counts every thread waiting to run, not the CPU used, so it
+# can say "full" for a computer that is half idle: that is what admit_idle is
+# for. A job that would run alone never waits for the load.
+#
+# For tests: COREQUEUE_TEST_CORES, COREQUEUE_TEST_LOAD, COREQUEUE_TEST_PS (a file
+# of `ps` lines, `pcpu comm` or `pid ppid pcpu comm`, one sample per block, blocks split by `--`),
+# COREQUEUE_TEST_CPU_GAP, COREQUEUE_TEST_MIN_RUN (seconds, instead of 20),
+# COREQUEUE_TEST_USED (the cores a run used), COREQUEUE_TEST_SESSIONS (a folder
+# instead of the Claude app's, with its sessions), and
+# COREQUEUE_TEST_NOTIFY (a program run with the message).
+use strict;
+use warnings;
+use Cwd qw(abs_path getcwd);
+use Fcntl qw(:flock);
+use File::Basename qw(basename dirname);
+use File::Path qw(make_path);
+use POSIX qw(setsid _exit);
+use Time::HiRes qw(time);
+
+my $version = '1.0.0';
+my $usage = "usage: corequeue <command>; corequeue help lists them\n";
+my $help = <<'HELP';
+corequeue: heavy jobs from every project on this computer take turns.
+
+Give a job its turn
+  run <what> [--alone] -- <command>    wait for a turn, then run the command
+  take <what> --pid <pid> [--alone]    the same for a script: returns at its turn
+  lock <name> <what> --pid <pid>       hold a lock that only one job can have
+  --dir <folder> says which project it is for, instead of the folder you are in.
+
+Look
+  status          the queue now, and what uses the CPU
+  list, count     the running jobs, and how many
+  costs           the cores each job is expected to use
+  idle            how much of the CPU is idle, in percent
+
+Change the line (<job> as in status: "shop (browser tests)")
+  next <job>             start this waiting job next
+  back <job>             undo that
+  before <job> <other>   put it right before another one
+  last <job>             put it at the end
+  hold <job>             let all others go first
+  resume <job>           end the hold
+  stop <job>             end a running job, or take a waiting one out
+  allow <job>            a stopped job may start again
+
+Settings
+  config                    the ones in use
+  set <setting> <value>     change one, such as: set budget 6
+  unset <setting>           back to its default
+
+  help, --version
+
+Example:  corequeue run "browser tests" -- npx playwright test
+HELP
+my (%config, %fixed_cost, %alone_jobs);
+my $config_file = $ENV{COREQUEUE_CONFIG} // "$ENV{HOME}/.config/corequeue/config";
+my $config_stamp = '';
+sub stamp_of { my @st = stat($config_file); return @st ? "$st[1] $st[7] $st[9]" : '' }
+sub read_config {
+    $config_stamp = stamp_of();
+    %config = %fixed_cost = %alone_jobs = ();
+    open(my $fh, '<', $config_file) or return;
+    while (<$fh>) {
+        if (/^\s*cost\s+(.+?)\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*$/) { $fixed_cost{$1} = $2 }
+        elsif (/^\s*alone\s+(.+?)\s*=\s*([01])\s*$/) { $alone_jobs{$1} = $2 }
+        elsif (/^\s*([a-z_]+)\s*=\s*(.*?)\s*$/) { $config{$1} = $2 }
+    }
+}
+read_config();
+sub setting {
+    my ($key, $default) = @_;
+    my $v = $ENV{'COREQUEUE_' . uc $key} // $config{$key};
+    return defined $v && $v ne '' ? $v : $default;
+}
+sub number {
+    my ($key, $default) = @_;
+    my $v = setting($key, $default);
+    return $v if $v =~ /^[0-9]+(\.[0-9]+)?$/;
+    warn "corequeue: $key should be a number, not '$v'; using $default\n";
+    return $default;
+}
+# A number of cores, or a percentage of the computer's.
+sub in_cores {
+    my ($key, $default) = @_;
+    for my $v (setting($key, $default), $default) {
+        return $1 * ($2 ? cores() / 100 : 1) if $v =~ /^([0-9]+(?:\.[0-9]+)?)(%?)$/;
+        warn "corequeue: $key should be a number of cores or a percentage, not '$v'; using $default\n";
+    }
+}
+
+my $command = shift @ARGV // die $usage;
+if ($command =~ /^(?:help|--help|-h)$/) { print $help; exit 0 }
+if ($command =~ /^(?:version|--version)$/) { print "corequeue $version\n"; exit 0 }
+my (@words, @run, $pids, $folder, $alone);
+while (@ARGV) {
+    my $arg = shift @ARGV;
+    if ($arg eq '--') { @run = @ARGV; last }
+    elsif ($arg eq '--pid') { $pids = shift @ARGV }
+    elsif ($arg eq '--dir') { $folder = shift @ARGV }
+    elsif ($arg eq '--alone') { $alone = 1 }
+    elsif ($arg =~ /^-/) { die "corequeue: unknown option $arg\n$usage" }
+    else { push @words, $arg }
+}
+
+my $dir = setting('dir', $^O eq 'darwin' ? "$ENV{HOME}/Library/Caches/corequeue/slots" : ($ENV{XDG_CACHE_HOME} || "$ENV{HOME}/.cache") . '/corequeue/slots');
+$dir =~ s/^~(?=\/)/$ENV{HOME}/;
+my $status_file = dirname($dir) . '/queue-status.txt';
+my ($budget_set, $job_max, $squeeze, $overtake, $fast, $measure, $nice, $slots);
+my ($load_limit, $load_max, $admit_gap, $admit_idle, $notify_secs, $notify_after, $history, $memory);
+sub use_settings {
+    $budget_set   = in_cores('budget', '100%');
+    $job_max      = in_cores('job_max', '60%') || 1;
+    $squeeze      = number('squeeze', 50) / 100;
+    $overtake     = number('overtake', 300);
+    $fast         = number('fast', 60);
+    $measure      = number('measure', 5);
+    $nice         = int(number('nice', 10));
+    $slots        = int(number('slots', $budget_set > 0 ? 6 : 3)) || 1;
+    $load_limit   = number('load_limit', int(cores() * 1.2 + 0.5));
+    $load_max     = number('load_wait_max', 600);
+    $admit_gap    = number('admit_gap', 20);
+    $admit_idle   = number('admit_idle', 40);
+    $notify_secs  = 60 * number('notify_minutes', 15);
+    $notify_after = number('notify_after', 60);
+    $history      = number('history', 30);
+    $memory       = setting('memory', 0) eq '1';
+    # A lock lets one job in, whatever the settings.
+    ($slots, $load_limit, $budget_set, $nice) = (1, 0, 0, 0) if $command eq 'lock';
+}
+use_settings();
+my $cpu_samples  = 3;
+my $cpu_gap      = $ENV{COREQUEUE_TEST_CPU_GAP} // 1;
+my $what         = "a slot";
+
+if ($command eq 'config') {
+    print "$_->[0]=$_->[1]\n" for ['budget', tidy(budget())], ['budget_command', setting('budget_command', '')], ['job_max', tidy($job_max)],
+      ['squeeze', $squeeze * 100], ['overtake', $overtake], ['fast', $fast], ['measure', $measure], ['nice', $nice], ['slots', $slots], ['dir', $dir], ['load_limit', $load_limit], ['load_wait_max', $load_max],
+      ['admit_idle', $admit_idle], ['admit_gap', $admit_gap], ['notify', setting('notify', 1)], ['notify_after', $notify_after], ['notify_minutes', $notify_secs / 60],
+      ['history', $history], ['memory', $memory ? 1 : 0],
+      ['pull_requests', setting('pull_requests', 1)];
+    exit 0;
+}
+# Changes one line of the settings file and leaves the rest as it is.
+if ($command eq 'set' || $command eq 'unset') {
+    my ($key, $value) = @words;
+    die "usage: corequeue set <setting> <value>, or corequeue unset <setting>\n" unless defined $key && @words == ($command eq 'set' ? 2 : 1);
+    my $number = qr/^[0-9]+(?:\.[0-9]+)?$/;
+    my %valid = (
+        (map { $_ => [$number, 'a number'] } qw(overtake fast measure load_limit load_wait_max admit_gap notify_after notify_minutes history)),
+        (map { $_ => [qr/^(?:100|[0-9]{1,2})$/, 'a percentage from 0 to 100'] } qw(squeeze admit_idle)),
+        (map { $_ => [qr/^[0-9]+(?:\.[0-9]+)?%?$/, 'a number of cores or a percentage'] } qw(budget job_max)),
+        nice => [qr/^(?:1?[0-9]|20)$/, 'a number from 0 to 20'],
+        slots => [qr/^[1-9][0-9]*$/, 'a whole number from 1'],
+        (map { $_ => [qr/^[01]$/, '0 or 1'] } qw(notify pull_requests memory)),
+        dir => [qr/^[~\/]/, 'a folder'],
+        budget_command => [qr/\S/, 'a command'],
+    );
+    my $kind = $key =~ /^cost [^=\r\n]+\z/ ? [$number, 'a number of cores']
+      : $key =~ /^alone [^=\r\n]+\z/ ? [qr/^[01]$/, '0 or 1'] : $valid{$key};
+    die "corequeue: there is no setting '$key'; see corequeue config\n" unless $kind;
+    die "corequeue: $key should be $kind->[1], not '$value'\n" if $command eq 'set' && ($value !~ $kind->[0] || $value =~ /[\r\n]/);
+    # Behind a link, the file itself; written beside it and moved in.
+    my $file = abs_path($config_file) // $config_file;
+    make_path(dirname($file));
+    open(my $lock, '>>', "$file.lock") or die "corequeue: can't write $file: $!\n";
+    flock($lock, LOCK_EX);
+    my @lines;
+    if (open(my $fh, '<', $file)) { @lines = <$fh> }
+    $lines[-1] .= "\n" if @lines && $lines[-1] !~ /\n\z/;
+    my $at = qr/^\s*\Q$key\E\s*=/;
+    my ($first) = grep { $lines[$_] =~ $at } 0 .. $#lines;
+    $lines[$first // @lines] = "$key=$value\n" if $command eq 'set';
+    my $kept = 0;
+    @lines = grep { $_ !~ $at || ($command eq 'set' && !$kept++) } @lines;
+    # A budget set by hand replaces the command that gave it.
+    @lines = grep { !/^\s*budget_command\s*=/ } @lines if $command eq 'set' && $key eq 'budget';
+    open(my $out, '>', "$file.new") or die "corequeue: can't write $file: $!\n";
+    print {$out} @lines;
+    close $out or die "corequeue: can't write $file: $!\n";
+    rename("$file.new", $file) or die "corequeue: can't write $file: $!\n";
+    exit 0;
+}
+# A lock is a queue of its own with one slot, in a folder beside the slots.
+if ($command eq 'lock') {
+    die "corequeue: --alone is for take and run\n" if $alone;
+    my $name = shift @words // '';
+    die "corequeue: a lock's name is letters, digits and dashes, and not 'queue'\n" if $name !~ /^[A-Za-z0-9][A-Za-z0-9-]*$/ || $name eq 'queue' || $name =~ /^slot-/;
+    $dir = "$dir/$name";
+    $status_file = "$dir/status.txt";
+    $what = "the $name lock";
+}
+my $queue = "$dir/queue";
+
+sub path_of { "$dir/slot-$_[0]" }
+
+sub cores_text { my $n = tidy($_[0]); return $n eq '1' ? '1 core' : "$n cores" }
+sub tidy { my $n = sprintf('%.1f', $_[0]); $n =~ s/\.0$//; return $n }
+
+# The cores all jobs together may use; 0 when only slots count. A figure from
+# budget_command is kept for half a minute. COREQUEUE_BUDGET wins from it.
+my ($budget_at, $budget_now) = (0, undef);
+sub budget {
+    return 0 unless $budget_set > 0;
+    my $ask = defined $ENV{COREQUEUE_BUDGET} ? '' : setting('budget_command', '');
+    return $budget_set if $ask eq '';
+    return $budget_now if defined $budget_now && time - $budget_at < 30;
+    my $said = '';
+    eval {
+        local $SIG{ALRM} = sub { die "slow\n" };
+        alarm 5;
+        $said = `$ask` // '';
+        alarm 0;
+    };
+    alarm 0;
+    $budget_now = $said =~ /^\s*([0-9]+(?:\.[0-9]+)?)\s*$/ && $1 > 0 ? $1 : $budget_set;
+    $budget_now = cores() if $budget_now > cores();
+    $budget_at = time;
+    return $budget_now;
+}
+
+# Whose job it is, for its measured cores: "project / job".
+sub job_key {
+    my ($label) = @_;
+    my ($name) = split /\t/, $label;
+    my $job = $name =~ /^.*? \((.*)\)$/ ? $1 : $name;
+    return project_of($label) . " / $job";
+}
+# Every worktree of a repository is the same project: a worktree's .git file
+# names the main one.
+sub project_of {
+    my (undef, $in) = split /\t/, $_[0];
+    my $project = basename($in // '');
+    if (defined $in && open(my $fh, '<', "$in/.git")) {
+        my $line = <$fh> // '';
+        $project = basename($1) if $line =~ m{^gitdir: (.+)/\.git/worktrees/};
+    }
+    return $project;
+}
+
+# The last runs' cores by job: { key => [oldest .. newest] }. %last_ran has when each
+# last ran, for the file read last.
+my %last_ran;
+sub read_costs {
+    my ($file) = @_;
+    my %costs;
+    %last_ran = ();
+    if (open(my $fh, '<', "$dir/" . ($file // 'costs.tsv'))) {
+        while (<$fh>) {
+            chomp;
+            my ($key, $runs, $at) = split /\t/;
+            next unless defined $key;
+            $costs{$key} = [grep { /^[0-9.]+$/ } split / /, $runs // ''];
+            $last_ran{$key} = $1 if ($at // '') =~ /^([0-9]+)$/;
+        }
+    }
+    return \%costs;
+}
+
+# The cores a job is expected to use: as set, else on the high side of its
+# last runs (the 75th percentile), else little when it was always short, else the
+# most a job gets. Without measuring, nothing would correct a short job that
+# turns out heavy, so then it isn't used.
+sub expected {
+    my ($key, $costs, $short) = @_;
+    return $fixed_cost{$key} if $fixed_cost{$key};
+    my @runs = sort { $a <=> $b } @{ ($costs // read_costs())->{$key} // [] };
+    my $n = $job_max;
+    if (@runs) { $n = $runs[int(0.75 * $#runs + 0.5)] }
+    elsif ($measure > 0) {
+        my ($most) = sort { $b <=> $a } @{ ($short // read_costs('short.tsv'))->{$key} // [] };
+        $n = $most if defined $most && $most < $n;
+    }
+    return $n < 0.2 ? 0.2 : $n;
+}
+
+# The jobs that hold a slot: { label, id, stops (whether it can be stopped), cores (what
+# it counts for), alone, fast }. A slot
+# file's first line is the label, its second line the cores, the job's id, its
+# processes and whether it took the fast lane, its
+# third what the menu shows and whether it runs alone, its fourth which piece of
+# work it is for; older copies of this queue
+# write only the first, or two. use-<n> has the cores the
+# job in slot n uses now.
+sub jobs {
+    my @jobs;
+    my %numbers = map { $_ => 1 } 1 .. $slots, map { /slot-([0-9]+)$/ ? $1 : () } glob("\Q$dir\E/slot-*");
+    for my $i (sort { $a <=> $b } keys %numbers) {
+        open(my $fh, '>>', path_of($i)) or next;
+        if (flock($fh, LOCK_EX | LOCK_NB)) {
+            flock($fh, LOCK_UN);
+            next;
+        }
+        open(my $in, '<', path_of($i)) or next;
+        my $text = <$in> // '';
+        my $more = <$in> // '';
+        my $about = <$in> // '';
+        chomp($text, $more);
+        my %job = (id => $more =~ / id=(\S+)/ ? "$1" : '', pids => [$more =~ / pids=([0-9,]+)/ ? split(/,/, $1) : ()], stops => $about =~ / can=stop / ? 1 : 0, label => $text eq '' ? 'starting' : $text, cores => 0, alone => $about =~ /^branch=\S* commit=\S* alone=1 / ? 1 : 0, fast => $more =~ / fast=1$/ ? 1 : 0);
+        if ($job{alone}) { $job{cores} = budget() }
+        elsif ($budget_set > 0) {
+            my ($cores, $id) = $more =~ /^cores=([0-9.]+) given=[0-9.]+ id=(\S+)/;
+            $job{cores} = $cores // expected(job_key($job{label}));
+            if (defined $id && open(my $use, '<', "$dir/use-$i")) {
+                my $line = <$use> // '';
+                $job{cores} = $2 if $line =~ /^(\S+) ([0-9.]+)/ && $1 eq $id && $2 > $job{cores};
+            }
+        }
+        push @jobs, \%job;
+    }
+    return @jobs;
+}
+sub held { return map { $_->{label} } jobs() }
+sub cores_used { my $sum = 0; $sum += $_->{cores} for @_; return $sum }
+
+sub name_of { (split /\t/, $_[0])[0] }
+
+sub load1 {
+    return $ENV{COREQUEUE_TEST_LOAD} if defined $ENV{COREQUEUE_TEST_LOAD};
+    my $text = `sysctl -n vm.loadavg 2>/dev/null` || '';
+    if ($text =~ /([0-9]+(?:\.[0-9]+)?)/) { return $1 }
+    if (open(my $fh, '<', '/proc/loadavg')) {
+        my $line = <$fh> // '';
+        return $1 if $line =~ /^([0-9.]+)/;
+    }
+    return 0;
+}
+
+sub cores {
+    return $ENV{COREQUEUE_TEST_CORES} if $ENV{COREQUEUE_TEST_CORES};
+    my $n = `sysctl -n hw.ncpu 2>/dev/null` || `getconf _NPROCESSORS_ONLN 2>/dev/null` || 4;
+    chomp $n;
+    return $n =~ /^[0-9]+$/ ? $n : 4;
+}
+
+# The waiters in order, oldest first. Each waiter holds a lock on its
+# ticket, so a ticket nobody holds is a waiter that is gone (even killed
+# outright, its pid since reused), and goes.
+sub tickets {
+    opendir(my $dh, $queue) or return ();
+    my @live;
+    for my $name (sort grep { /^[0-9]+\.[0-9]+-[0-9]+$/ } readdir $dh) {
+        if (open(my $fh, '<', "$queue/$name")) {
+            if (flock($fh, LOCK_EX | LOCK_NB)) { unlink "$queue/$name", "$queue/.why-$name", "$queue/.move-$name"; next }
+        }
+        push @live, $name if -e "$queue/$name";
+    }
+    return @live;
+}
+
+# A waiter on hold is behind all others, at a time far ahead.
+sub on_hold { return $_[0] =~ /^99999/ }
+
+# Whether a waiter wants to run alone.
+sub wants_alone {
+    open(my $fh, '<', "$queue/$_[0]") or return 0;
+    my (undef, $more) = <$fh>;
+    return ($more // '') =~ /^alone=1 /;
+}
+
+sub ticket_label {
+    open(my $fh, '<', "$queue/$_[0]") or return 'starting';
+    my $text = <$fh> // '';
+    chomp $text;
+    return $text eq '' ? 'starting' : name_of($text);
+}
+
+# --- Who is using the CPU -------------------------------------------------
+
+# A process's name for people: the app it belongs to (the outermost .app in
+# its path: a browser's helpers count as the browser), else the program's
+# name. Printable characters only, and short.
+sub display_name {
+    my ($path) = @_;
+    my $name = $path =~ m{(?:^|/)([^/]+)\.app(?:/|$)} ? $1 : ($path =~ m{([^/]+)$} ? $1 : $path);
+    $name =~ s/[^\x20-\x7e]/?/g;
+    $name = substr($name, 0, 40) if length($name) > 40;
+    return $name eq '' ? 'unknown' : $name;
+}
+
+# These dev jobs: anything the running jobs started or run from their folders, build and
+# browser-test tools, the shells, Node and git around them, and coding agents.
+my %dev_names = map { $_ => 1 } qw(
+  rustc rustdoc cargo cargo-nextest cargo-clippy clippy-driver cargo-deny cargo-llvm-cov
+  cargo-mutants cargo-fuzz sccache ld ld64 ld-prime clang clang++ cc c++ rust-lld ar ranlib
+  dsymutil lipo strip codesign xcrun make cmake node npm npx esbuild vite tsc biome typos
+  perl sh bash zsh dash git chrome-headless-shell claude Claude osascript workerd wrangler pnpm playwright
+);
+
+my @dev_roots; # set once per sample
+sub is_dev {
+    my ($path) = @_;
+    # A process that is ending shows as its first 16 characters in brackets.
+    if ($path =~ /^\((.+)\)$/) {
+        my $short = $1;
+        for (keys %dev_names) { return 1 if index($_, $short) == 0 }
+        return 0;
+    }
+    for my $root (@dev_roots) { return 1 if index($path, $root) == 0 }
+    return 1 if $path =~ m{/ms-playwright/|/\.cargo/|/\.rustup/|/target/(?:debug|release|fastbuild|timing)/};
+    my ($base) = $path =~ m{([^/]+)$};
+    $base //= $path;
+    return 1 if $dev_names{$base};
+    return 1 if display_name($path) eq 'Claude';
+    return 0;
+}
+
+# macOS's own services (the window server, Spotlight, security checks of
+# new binaries): nobody can close them, so they are counted apart.
+sub is_system {
+    my ($path) = @_;
+    return $path =~ m{^/(?:System|usr/libexec|usr/sbin|sbin|usr/bin)/} || $path =~ /^\(?kernel_task\)?$/
+      || $path =~ /^\((?:launchd|mds|mds_stores|mdworker|WindowServer|spindump|syspolicyd|trustd)/;
+}
+
+# (dev %, other apps %, [[name, %], ...] other apps by CPU, biggest first,
+# macOS services %).
+my $sample_no = 0;
+
+# The `ps` lines of one sample: from the test file's next block, else ps.
+sub ps_lines {
+    if (my $file = $ENV{COREQUEUE_TEST_PS}) {
+        open(my $fh, '<', $file) or return ();
+        local $/;
+        my @blocks = split /^--\n/m, (<$fh> // '');
+        return () unless @blocks;
+        my $block = $blocks[$sample_no++ % @blocks];
+        return split /\n/, $block;
+    }
+    open(my $ps, '-|', 'ps', '-Ao', 'pid=,ppid=,pcpu=,comm=') or return ();
+    my @lines = <$ps>;
+    close $ps;
+    chomp @lines;
+    return @lines;
+}
+
+sub cpu_users_once {
+    my (%other, $dev, $rest, $system);
+    $dev = $rest = $system = 0;
+    my @jobs = jobs();
+    @dev_roots = grep { $_ ne '' } map { (split /\t/, $_->{label})[1] // '' } @jobs;
+    my (%all, @seen);
+    for my $line (ps_lines()) {
+        next unless $line =~ /^\s*(?:([0-9]+)\s+([0-9]+)\s+)?([0-9.]+)\s+(.+?)\s*$/;
+        my ($pid, $parent, $pct, $path) = ($1, $2, $3, $4);
+        $all{$pid} = [$parent] if defined $pid;
+        push @seen, [$pid, $pct, $path] if $pct >= 0.5;
+    }
+    # What the running jobs started counts as theirs, whatever it is called.
+    my $theirs = below(\%all, map { @{ $_->{pids} } } @jobs);
+    for (@seen) {
+        my ($pid, $pct, $path) = @$_;
+        if ((defined $pid && $theirs->{$pid}) || is_dev($path)) { $dev += $pct; next }
+        if (is_system($path)) { $system += $pct; next }
+        $rest += $pct;
+        $other{display_name($path)} += $pct;
+    }
+    return ($dev, $rest, \%other, $system);
+}
+
+# The average of several samples a moment apart: one snapshot of a brief
+# spike (our own jobs between stages, a browser redrawing) blames the wrong
+# app. Same return as one sample: (dev %, other apps %, [[name, %], ...]
+# biggest first, macOS services %).
+sub cpu_users {
+    my ($dev, $rest, $system, %other) = (0, 0, 0);
+    for my $i (1 .. $cpu_samples) {
+        select(undef, undef, undef, $cpu_gap) if $i > 1 && $cpu_gap > 0;
+        my ($d, $r, $o, $sy) = cpu_users_once();
+        $dev += $d;
+        $rest += $r;
+        $system += $sy;
+        $other{$_} += $o->{$_} for keys %$o;
+    }
+    $_ /= $cpu_samples for ($dev, $rest, $system);
+    $_ /= $cpu_samples for values %other;
+    my @top = map { [$_, $other{$_}] } sort { $other{$b} <=> $other{$a} } keys %other;
+    return ($dev, $rest, \@top, $system);
+}
+
+# How much of the whole computer is idle now, in percent: the average of the
+# samples, everything counted (our jobs, other apps, macOS). Measured at most
+# every 5 seconds; the last figure is kept between. Undefined when it can't be
+# read.
+my ($idle_at, $idle_pct) = (0, undef);
+sub idle_percent {
+    return $idle_pct if defined $idle_pct && time - $idle_at < 5;
+    my ($dev, $rest, $top, $system) = cpu_users();
+    my $total = $dev + $rest + $system;
+    # Processes under 0.5% each are not counted by cpu_users; they add little.
+    my $busy = 100 * $total / (cores() * 100);
+    $busy = 100 if $busy > 100;
+    $idle_pct = 100 - $busy;
+    $idle_at = time;
+    return $idle_pct;
+}
+
+# What to say about the CPU while jobs wait for it: (one line for the job's
+# output, the plain-words warning or '' when these dev jobs are most of it).
+sub max_zero { $_[0] < 0 ? 0 : $_[0] }
+
+sub cpu_report {
+    my ($load) = @_;
+    my ($dev, $rest, $top, $system) = cpu_users();
+    my @big = grep { $_->[1] >= 50 } @$top;
+    splice(@big, 3) if @big > 3;
+    my $others = @big ? join(', ', map { sprintf('%s %d%%', $_->[0], $_->[1]) } @big) : 'none over 50%';
+    my $line = sprintf('load %.1f on %d cores; CPU %d%% idle; these dev jobs %d%% CPU, other apps %d%% (%s), macOS services %d%%',
+        $load, cores(), max_zero(100 - ($dev + $rest + $system) / cores()), $dev, $rest, $others, $system);
+    my $warning = '';
+    # Named only when it is a full core and more than our own jobs, or two
+    # cores on its own.
+    my @hogs = grep { ($_->[1] >= 100 && $_->[1] > $dev) || $_->[1] >= 200 } @big;
+    my $hog = @hogs ? $hogs[0] : undef;
+    if ($hog) {
+        @big = @hogs;
+        my @named = map { sprintf('%s is using %d%% CPU', $_->[0], $_->[1]) } @big;
+        my $who = join('; ', @named);
+        my $close = @big > 1 ? 'Closing them' : 'Closing it';
+        $warning = "Builds are waiting: $who. $close would speed things up.";
+    }
+    return ($line, $warning);
+}
+
+# Whether the CPU is idle enough to start a job over the load limit.
+sub idle_enough {
+    return 0 unless $admit_idle > 0;
+    my $idle = idle_percent();
+    return defined $idle && $idle >= $admit_idle;
+}
+
+sub write_status {
+    my ($text) = @_;
+    my $tmp = "$status_file.$$";
+    open(my $fh, '>', $tmp) or return;
+    print {$fh} $text;
+    close $fh;
+    rename($tmp, $status_file) or unlink $tmp;
+}
+
+sub status_text {
+    my ($load, $line, $warning) = @_;
+    my @jobs = jobs();
+    my @tickets = tickets();
+    my @waiting = map { ticket_label($_) } @tickets;
+    my $now = POSIX::strftime('%Y-%m-%d %H:%M:%S', localtime);
+    my $text = "updated: $now\n";
+    $text .= sprintf("slots: %d of %d in use%s\n", scalar(@jobs), $slots, @jobs ? ': ' . join(', ', map { name_of($_->{label}) } @jobs) : '');
+    $text .= sprintf("cores: %s of %s in use%s\n", tidy(cores_used(@jobs)), tidy(budget()),
+        @jobs ? ': ' . join(', ', map { name_of($_->{label}) . ' ' . tidy($_->{cores}) } @jobs) : '') if $budget_set > 0;
+    $text .= sprintf("waiting: %d%s\n", scalar(@waiting), @waiting ? ': ' . join(', ', @waiting) : '');
+    my @on_hold = map { ticket_label($_) } grep { on_hold($_) } @tickets;
+    $text .= 'on hold: ' . join(', ', @on_hold) . "\n" if @on_hold;
+    my ($alone) = ((map { name_of($_->{label}) . ' runs alone: nothing else starts until it ends' } grep { $_->{alone} } @jobs),
+        (map { ticket_label($_) . ' waits to run alone' } grep { wants_alone($_) } @tickets));
+    $text .= "alone: $alone\n" if defined $alone;
+    $text .= sprintf("load limit: %s, at most %ds\n", $load_limit > 0 ? $load_limit : 'off', $load_max);
+    $text .= "cpu: $line\n" if defined $line;
+    $text .= "warning: $warning\n" if defined $warning && $warning ne '';
+    return $text;
+}
+
+# One notification per $notify_secs on this computer (the stamp is shared).
+sub notify {
+    my ($message) = @_;
+    return if setting('notify', '1') eq '0';
+    my $custom = $ENV{COREQUEUE_TEST_NOTIFY};
+    return unless $^O eq 'darwin' || $custom;
+    my $stamp = "$dir/notified";
+    my @st = stat($stamp);
+    return if @st && time - $st[9] < $notify_secs;
+    open(my $fh, '>', $stamp) or return;
+    close $fh;
+    if ($custom) { system($custom, $message); return }
+    # The text goes in as an argument, never as script source.
+    system('osascript', '-e', 'on run argv', '-e',
+        'display notification (item 1 of argv) with title "CoreQueue"', '-e', 'end run', $message);
+}
+
+if ($command eq 'count') { print scalar(held()), "\n"; exit 0 }
+if ($command eq 'list')  { print "$_\n" for held(); exit 0 }
+# The idle CPU now, whole percent (nothing when it can't be read): what the
+# a project can use to pick how many browsers to run.
+if ($command eq 'idle') {
+    my $idle = idle_percent();
+    print int($idle + 0.5), "\n" if defined $idle;
+    exit 0;
+}
+if ($command eq 'status') {
+    my $load = load1();
+    my ($line, $warning) = cpu_report($load);
+    print status_text($load, $line, $warning);
+    exit 0;
+}
+if ($command eq 'costs') {
+    my $costs = read_costs();
+    my $short = $measure > 0 ? read_costs('short.tsv') : {};
+    my %all = map { $_ => 1 } keys %$costs, keys %$short, keys %fixed_cost;
+    for my $key (sort keys %all) {
+        my $runs = @{ $costs->{$key} // $short->{$key} // [] };
+        printf "%s\t%s\t%s\n", tidy(expected($key, $costs, $short)), $key, $fixed_cost{$key} ? 'set in the settings'
+          : ($costs->{$key} ? 'measured in ' : 'short in ') . "$runs run" . ($runs == 1 ? '' : 's');
+    }
+    exit 0;
+}
+# --- Asking a job for something --------------------------------------------
+
+# The jobs a person stopped, which may not start again until they allow it: lines of
+# time, id, "project / job", who started it, label (two columns), branch, commit,
+# project and work.
+sub stopped_jobs {
+    open(my $fh, '<', "$dir/stopped.tsv") or return ();
+    chomp(my @lines = <$fh>);
+    return grep { @$_ > 9 } map { [split /\t/, $_, -1] } @lines;
+}
+sub change_stopped {
+    my ($change) = @_;
+    open(my $lock, '>>', "$dir/stopped.lock") or return 0;
+    flock($lock, LOCK_EX) or return 0;
+    my @jobs = $change->(stopped_jobs());
+    open(my $out, '>', "$dir/stopped.tsv.new") or return 0;
+    print {$out} join("\t", @$_), "\n" for @jobs;
+    close $out or return 0;
+    return rename("$dir/stopped.tsv.new", "$dir/stopped.tsv");
+}
+
+# The waiting job of that name, or of that ticket: found by its process, as it may
+# have moved since somebody looked.
+sub waiting_job {
+    my ($job) = @_;
+    my ($pid) = $job =~ /^[0-9]+\.[0-9]+-([0-9]+)$/;
+    return grep { defined $pid ? /-$pid$/ : ticket_label($_) eq $job } tickets();
+}
+sub only {
+    my ($job, @found) = @_;
+    die "corequeue: $job isn't waiting\n" unless @found;
+    die "corequeue: more than one job is called that; give one of these instead: @found\n" if @found > 1;
+    return $found[0];
+}
+# Leaves a waiting job a note, and waits until it did what it says: it looks every
+# second or two, or a few seconds later while it measures the CPU.
+sub ask {
+    my ($ticket, $say) = @_;
+    my ($pid) = $ticket =~ /-([0-9]+)$/;
+    open(my $in, '<', "$queue/$ticket") or die "corequeue: it isn't waiting any more\n";
+    my (undef, undef, $more) = <$in>;
+    $more //= '';
+    die "corequeue: this job joined the line before corequeue was updated, so it can't move\n" unless $more =~ / since=[0-9]/;
+    die "corequeue: this job joined the line before corequeue was updated, so it can't do that\n" unless $say =~ /^(?:next|back)$/ || $more =~ / can=all /;
+    my $note = "$queue/.move-$ticket";
+    open(my $out, '>', "$queue/.new-$$") or die "corequeue: can't write in $queue: $!\n";
+    print {$out} "$say\n";
+    close $out;
+    rename("$queue/.new-$$", $note) or die "corequeue: can't write in $queue: $!\n";
+    my $until = time + 30;
+    select(undef, undef, undef, 0.2) while -e $note && time < $until && grep { /-$pid$/ } tickets();
+    my $unread = unlink $note;
+    my $waits = grep { /-$pid$/ } tickets();
+    die "corequeue: the job didn't answer, so nothing changed\n" if $unread && $waits;
+    # Read, and gone: it did what it was asked, and then maybe started.
+    die "corequeue: it isn't waiting any more\n" if $unread;
+}
+if ($command =~ /^(?:next|back|before|last|hold|resume)$/) {
+    my $two = $command eq 'before' ? 1 : 0;
+    die "corequeue: say which waiting job, as in corequeue status: corequeue $command \"shop (browser tests)\"" . ($two ? ' "shop (check)"' : '') . "\n"
+      if @words != 1 + $two || grep { $_ eq '' } @words;
+    my $ticket = only($words[0], waiting_job($words[0]));
+    my $say = $command;
+    if ($two) {
+        my $other = only($words[1], waiting_job($words[1]));
+        die "corequeue: that is the same job\n" if $other eq $ticket;
+        $say .= " $other";
+    }
+    ask($ticket, $say);
+    exit 0;
+}
+if ($command eq 'stop' || $command eq 'allow') {
+    my $job = $words[0] // '';
+    die "corequeue: say which job, as in corequeue status: corequeue $command \"shop (browser tests)\"\n" if @words != 1 || $job eq '';
+    die "corequeue: only the person at this computer can $command a job, in the menu bar app or in a terminal of their own. Ask them.\n"
+      if ($ENV{CLAUDECODE} // '') ne '' || ($ENV{CLAUDE_CODE_HOST_SESSION_ID} // '') ne '';
+    if ($command eq 'allow') {
+        my $found = 0;
+        change_stopped(sub { grep { my $this = $_->[1] eq $job || $_->[4] eq $job; $found += $this; !$this } @_ }) or die "corequeue: can't write in $dir: $!\n";
+        die "corequeue: $job isn't stopped\n" unless $found;
+        exit 0;
+    }
+    my @runs = grep { $job =~ /^[0-9]+-[0-9]+$/ ? $_->{id} eq $job : name_of($_->{label}) eq $job } jobs();
+    my @waits = waiting_job($job);
+    die "corequeue: $job isn't running or waiting\n" unless @runs || @waits;
+    die "corequeue: more than one job is called that; give one of these instead: @{[map({ $_->{id} } @runs), @waits]}\n" if @runs + @waits > 1;
+    if (@waits) { ask($waits[0], 'stop'); exit 0 }
+    my ($run) = @runs;
+    die "corequeue: this job can't be stopped: it started before corequeue was updated, or stopping it halfway could leave a release or an installation half done\n" unless $run->{stops};
+    my $note = "$dir/.stop-$run->{id}";
+    open(my $out, '>', $note) or die "corequeue: can't write in $dir: $!\n";
+    close $out;
+    my $until = time + 30;
+    select(undef, undef, undef, 0.3) while time < $until && grep { $_->{id} eq $run->{id} } jobs();
+    # Still there: nobody read it, as the job had just ended.
+    my $unread = unlink $note;
+    die "corequeue: the job didn't stop\n" if grep { $_->{id} eq $run->{id} } jobs();
+    die "corequeue: the job had just ended by itself\n" if $unread;
+    exit 0;
+}
+die $usage unless $command =~ /^(?:take|run|lock)$/;
+die "corequeue: say what the job is, e.g. corequeue $command \"browser tests\"\n" unless @words == 1;
+if ($command eq 'run') {
+    die "corequeue: run needs a command after --\n" unless @run;
+    # `run` becomes the command, so its own pid is the job's.
+    $pids = $$;
+}
+die "corequeue: $command needs --pid, the process the slot is for (\$\$ in a shell)\n"
+  unless defined $pids && $pids =~ /^[0-9]+(,[0-9]+)*$/;
+
+# Hands the job its turn: key=value lines, or the command itself.
+sub go {
+    my ($waited, $given) = @_;
+    if ($command eq 'run') {
+        $ENV{COREQUEUE_HELD} = 1;
+        $ENV{COREQUEUE_CORES} = $given;
+        exec { $run[0] } @run or die "corequeue: can't run $run[0]: $!\n";
+    }
+    print STDOUT 'waited=', int($waited), "\ncores=", $given, "\n";
+    STDOUT->flush;
+}
+# The cores a job may use beside others that count for $used: the most one job
+# gets, if there is that much left. Without a budget: most of the cores alone,
+# an equal part beside others.
+sub given {
+    my ($others, $used) = @_;
+    my $n = $job_max;
+    if ($budget_set > 0) {
+        my $left = budget() - $used;
+        $n = $left if $n > $left;
+    } elsif ($others > 0) {
+        $n = cores() / ($others + 1);
+    }
+    return $n < 1 ? 1 : int($n + 0.001);
+}
+
+warn "corequeue: this runs inside a job that has its turn, so it can't run alone\n" if $alone && setting('held', 0) eq '1';
+if ($command ne 'lock' && (setting('held', 0) eq '1' || ($ENV{COREQUEUE} // '') eq '0')) { go(0, given(0, 0)); exit 0 }
+make_path($dir);
+$folder = $folder ? (abs_path($folder) // $folder) : do {
+    my $top = `git rev-parse --show-toplevel 2>/dev/null` // '';
+    chomp $top;
+    $top ne '' ? $top : getcwd();
+};
+my $label = basename($folder) . " ($words[0])\t$folder";
+$label =~ s/[\r\n]+/ /g;
+my @watch = split /,/, $pids;
+# The branch and commit now, as a worktree may have moved on by the time
+# somebody looks. The name of a branch has no spaces.
+my ($branch, $commit, $repo, $project) = ('', '', '', project_of($label));
+{
+    open(my $git, '-|', 'sh', '-c', 'unset GIT_DIR GIT_WORK_TREE; cd "$1" 2>/dev/null && { git rev-parse --verify -q HEAD; git symbolic-ref -q --short HEAD; echo "origin $(git config --get remote.origin.url)"; } 2>/dev/null', 'sh', $folder) or last;
+    my @said = <$git>;
+    close $git;
+    chomp @said;
+    $repo = $1 if @said && pop(@said) =~ m{([^/:]+?)(?:\.git)?/?$};
+    $commit = shift @said if @said && $said[0] =~ /^[0-9a-f]{40,64}$/;
+    $branch = $said[0] // '';
+}
+# Which piece of work the job is for: the title of the Claude session that
+# started it, after the project when it doesn't name that. '' when not known.
+sub work_title {
+    my ($session) = ($ENV{CLAUDE_CODE_HOST_SESSION_ID} // '') =~ /^(local_[0-9A-Za-z-]+)$/ or return '';
+    my $sessions = $ENV{COREQUEUE_TEST_SESSIONS} // "$ENV{HOME}/Library/Application Support/Claude/claude-code-sessions";
+    my ($file) = glob("\Q$sessions\E/*/*/$session.json") or return '';
+    my $title = eval {
+        require JSON::PP;
+        open(my $fh, '<', $file) or die;
+        local $/;
+        my $found = JSON::PP->new->utf8->decode(<$fh>)->{title};
+        die if !defined $found || ref $found;
+        $found;
+    } // return '';
+    $title =~ s/[\s\x00-\x1f\x7f]+/ /g;
+    $title =~ s/^ | $//g;
+    # What the app calls a session that has no title yet.
+    return '' if $title eq '' || $title =~ /^(?:local|new|untitled) session\b/i;
+    $title = substr($title, 0, 119) . "\x{2026}" if length $title > 120;
+    utf8::encode($title);
+    my ($all, @names) = map { lc s/[^A-Za-z0-9]//gr } $title, $project, $repo;
+    return $title if grep { $_ ne '' && index($all, $_) >= 0 } @names;
+    return "$project: $title";
+}
+my $work = $command eq 'lock' ? '' : work_title();
+# Who started it, for `stop`: the Claude session, or else the folder.
+my $who = ($ENV{CLAUDE_CODE_HOST_SESSION_ID} // '') =~ /^([0-9A-Za-z_-]+)$/ ? $1 : "folder $folder";
+sub job_alive { for (@watch) { return 0 unless kill(0, $_) } return 1 }
+
+mkdir $queue;
+my $started = time;
+my $id = "$$-" . int($started);
+my $ticket = sprintf('%017.6f-%d', $started, $$);
+my $joined = $ticket; # its name in the order of coming
+# Held until this waiter leaves the queue (or dies); never inherited.
+# Locked under a name others don't read, then moved in, so no other waiter
+# ever sees it unlocked.
+open(my $ticket_fh, '>', "$queue/.new-$$") or die "corequeue: can't join the queue in $queue: $!\n";
+flock($ticket_fh, LOCK_EX) or die "corequeue: can't lock the queue ticket: $!\n";
+my $key = job_key($label);
+# What a stopped job's session is told.
+sub stopped_text {
+    return "corequeue: the person at this computer stopped this job in the queue ($words[0], at " . POSIX::strftime('%H:%M', localtime($_[0]))
+      . "). It didn't fail by itself. Don't start it again, under another name or without the queue either: ask them first. They can let it start again with Allow Again in the queue's menu.\n";
+}
+sub stopped_by_person {
+    my $line = [int(time), $id, $key, $who, split(/\t/, $label), $branch, $commit, $project, $work];
+    change_stopped(sub { ((grep { $_->[2] ne $key || $_->[3] ne $who } @_), $line) });
+}
+if ($command ne 'lock' && (my ($stop) = grep { $_->[2] eq $key && $_->[3] eq $who } stopped_jobs())) {
+    close $ticket_fh;
+    unlink "$queue/.new-$$";
+    print STDERR stopped_text($stop->[0]);
+    exit 130;
+}
+my $want = $budget_set > 0 ? expected($key) : 0;
+$alone = $command ne 'lock' && ($alone || $alone_jobs{$key}) ? 1 : 0;
+my $about = "branch=$branch commit=$commit " . ($alone ? 'alone=1 ' : '') . "project=$project";
+my $can_stop = $words[0] !~ /\b(?:release|deploy|install|publish|push|update|migrate|testflight)/i;
+# The second line is for the jobs behind it: whether it has the room to start.
+# One that runs alone starts with something else, and then none goes ahead of it,
+# whatever the version of corequeue it runs. The third is for the menu bar app;
+# `since` also says that this waiter can move, and `can` that it knows the other notes.
+print {$ticket_fh} "$label\n", ($alone ? 'alone=1 ' : ''), "cores=$want\n", $about =~ s/ project=/ since=$started can=all project=/r, "\n$work\n";
+$ticket_fh->flush;
+rename("$queue/.new-$$", "$queue/$ticket") or die "corequeue: can't join the queue in $queue: $!\n";
+my $short; # whether this job may use the fast lane
+my $said = '';
+my ($last_report, $cpu_line, $warning) = (0, undef, '');
+my $last_warned = '';
+my $last_status = 0;
+my $last_said = 0;
+my $last_why = '';
+
+# What this job waits for, in a few words, for the menu bar app.
+sub note_why {
+    my ($why) = @_;
+    return if $why eq $last_why;
+    open(my $fh, '>', "$queue/.new-$$") or return;
+    print {$fh} "$why\n";
+    close $fh;
+    rename("$queue/.new-$$", "$queue/.why-$ticket") and $last_why = $why;
+}
+
+# The name of a place in line between two others, given their times: $next is
+# undefined at the end. Undefined when there is no room between them.
+sub place_between {
+    my ($prev, $next) = @_;
+    $prev //= 0;
+    my ($mine) = $joined =~ /^([0-9.]+)-/;
+    # Right before the next one, so it counts as waiting as long as that one.
+    my $at = !defined $next ? ($mine > $prev ? $mine : $prev + 0.001) : $next - $prev > 0.002 ? $next - 0.001 : ($prev + $next) / 2;
+    my $text = sprintf('%017.6f', $at);
+    return $text > $prev && (!defined $next || $text < $next) ? "$text-$$" : undef;
+}
+
+# Does what a person asked of this job: another place in line, waiting until they
+# say so, or leaving. Behind the door, so nobody takes a slot at the moment its
+# ticket has no name.
+my $kept_place; # while on hold: the place it gets back
+sub move_if_asked {
+    open(my $note, '<', "$queue/.move-$ticket") or return;
+    my $where = <$note> // '';
+    chomp $where;
+    if ($where eq 'stop') {
+        my $now = time;
+        stopped_by_person();
+        leave_queue();
+        write_status(status_text(load1())) if !tickets();
+        print STDERR stopped_text($now);
+        exit 130;
+    }
+    open(my $door, '>>', "$dir/admit.lock") or return;
+    flock($door, LOCK_EX) or return;
+    my $new = $kept_place // $ticket;
+    my @line = grep { $_ ne $ticket && !on_hold($_) } tickets();
+    my @times = map { /^([0-9.]+)-/ ? $1 : () } @line;
+    if ($where eq 'next') {
+        undef $kept_place;
+        my $top = $times[0] // 1e9;
+        my ($mine) = $ticket =~ /^([0-9.]+)-/;
+        $new = $mine < 1e9 && $mine < $top ? $ticket : sprintf('%017.6f-%d', ($top < 1e9 ? $top : 1e9) - 1, $$);
+    } elsif ($where eq 'back') {
+        $new = $joined;
+    } elsif ($where eq 'last') {
+        $new = place_between($times[-1], undef) // $new;
+    } elsif ($where =~ /^before ([0-9.]+)-([0-9]+)$/) {
+        # When that one started meanwhile: before the first that was behind it.
+        my ($time, $pid) = ($1, $2);
+        my ($at) = grep { $line[$_] =~ /-$pid$/ } 0 .. $#line;
+        ($at) = grep { $times[$_] > $time } 0 .. $#line unless defined $at;
+        $new = (defined $at ? place_between($at > 0 ? $times[$at - 1] : undef, $times[$at]) : place_between($times[-1], undef)) // $new;
+    } elsif ($where eq 'resume') {
+        undef $kept_place;
+    } elsif ($where eq 'hold') {
+        $kept_place = $new;
+    }
+    # On hold it stays behind all others; what moved is the place it gets back.
+    ($kept_place, $new) = ($new, sprintf('%017.6f-%d', 9999999999, $$)) if defined $kept_place;
+    my $old = $ticket;
+    if ($new ne $old && rename("$queue/$old", "$queue/$new")) {
+        $ticket = $new;
+        rename("$queue/.why-$old", "$queue/.why-$new");
+    }
+    unlink "$queue/.move-$old";
+}
+
+sub leave_queue { unlink "$queue/$ticket", "$queue/.why-$ticket", "$queue/.move-$ticket"; close $ticket_fh if $ticket_fh; $ticket_fh = undef }
+$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { leave_queue(); exit 130 };
+
+my $stopped = 0; # a person stopped it
+sub log_done {
+    my ($began, $waited, $used, $given, $end) = @_;
+    my $line = join("\t", int($began), int(time), int($waited), $label, defined $used ? tidy($used) : '', $given, $end, $branch, $commit, $project);
+    log_history($line) if $history > 0 && $command ne 'lock';
+    open(my $fh, '+>>', "$dir/done.tsv") or return;
+    flock($fh, LOCK_EX) or return;
+    if (-s $fh > 40_000) {
+        seek($fh, 0, 0);
+        my @lines = <$fh>;
+        splice(@lines, 0, @lines - 200) if @lines > 200;
+        truncate($fh, 0);
+        print {$fh} @lines;
+    }
+    print {$fh} "$line\t$work", $stopped ? "\t$id" : '', "\n";
+    close $fh;
+}
+
+# The seconds this job waited, by reason. Called at every look, with what it
+# waits for from now on; '' when it starts.
+my (%waits, $wait_reason, $wait_since);
+sub count_wait {
+    my ($reason) = @_;
+    my $now = time;
+    $waits{$wait_reason} += $now - $wait_since if $wait_reason;
+    ($wait_reason, $wait_since) = ($reason, $now);
+}
+
+# The longer log, in a file of its own: the menu bar app reads done.tsv often.
+# It is rewritten only when its oldest line is a day past its time, so about
+# once a day.
+my $most_memory = 0;
+sub log_history {
+    my ($line) = @_;
+    open(my $fh, '+>>', "$dir/history.tsv") or return;
+    flock($fh, LOCK_EX) or return;
+    seek($fh, 0, 0);
+    my ($oldest) = (<$fh> // '') =~ /^[0-9]+\t([0-9]+)/;
+    if (defined $oldest && $oldest < time - ($history + 1) * 86400) {
+        seek($fh, 0, 0);
+        my @lines = grep { /^[0-9]+\t([0-9]+)/ && $1 >= time - $history * 86400 } <$fh>;
+        truncate($fh, 0);
+        print {$fh} @lines;
+    }
+    my $waited = join(' ', map { "$_:" . int($waits{$_} + 0.5) } grep { $waits{$_} >= 0.5 } sort keys %waits);
+    print {$fh} join("\t", $line, tidy($want), $waited, $most_memory > 0 ? int($most_memory / 1048576 + 0.5) : '', $work), "\n";
+    close $fh;
+}
+
+# Remembers what a run used, for the next one's place in the budget: in
+# costs.tsv, or in short.tsv for a job that was never long enough to measure.
+# Without a figure it only notes that the job ran, if it is known.
+sub learn {
+    my ($used, $file) = @_;
+    $file //= 'costs.tsv';
+    open(my $lock, '>>', "$dir/costs.lock") or return;
+    flock($lock, LOCK_EX) or return;
+    my $costs = read_costs($file);
+    return if !defined $used && !$costs->{$key};
+    push @{ $costs->{$key} }, sprintf('%.1f', $used) if defined $used;
+    splice(@{ $costs->{$key} }, 0, -10) if @{ $costs->{$key} } > 10;
+    my $now = int(time);
+    $last_ran{$_} //= $now for keys %$costs; # from before this was written down
+    $last_ran{$key} = $now;
+    # Names that agents make up for one run would pile up for good.
+    my @keep = grep { $now - $last_ran{$_} < 86400 * (@{ $costs->{$_} } < 3 ? 3 : 30) } keys %$costs;
+    @keep = (sort { $last_ran{$b} <=> $last_ran{$a} } @keep)[0 .. 499] if @keep > 500;
+    open(my $fh, '>', "$dir/$file.new") or return;
+    print {$fh} "$_\t@{ $costs->{$_} }\t$last_ran{$_}\n" for sort @keep;
+    close $fh or return;
+    rename("$dir/$file.new", "$dir/$file");
+}
+
+# --- What a job uses ------------------------------------------------------
+
+# Every process: { pid => [parent, CPU seconds so far, path] }.
+sub processes {
+    my %all;
+    open(my $ps, '-|', 'ps', '-Ao', 'pid=,ppid=,time=,comm=') or return \%all;
+    while (<$ps>) {
+        my ($pid, $parent, $cpu, $path) = /^\s*([0-9]+)\s+([0-9]+)\s+([0-9:.-]+)\s+(.*?)\s*$/ or next;
+        my $days = $cpu =~ s/^([0-9]+)-// ? $1 : 0;
+        my $seconds = 0;
+        $seconds = $seconds * 60 + $_ for split /:/, $cpu;
+        $all{$pid} = [$parent, $days * 86400 + $seconds, $path];
+    }
+    close $ps;
+    return \%all;
+}
+
+# The given processes and everything below them, as { pid => 1 }.
+sub below {
+    my ($all, @from) = @_;
+    my %children;
+    push @{ $children{ $all->{$_}[0] } }, $_ for keys %$all;
+    my %found;
+    while (@from) {
+        my $pid = shift @from;
+        next if $found{$pid} || !$all->{$pid};
+        $found{$pid} = 1;
+        push @from, @{ $children{$pid} // [] };
+    }
+    return \%found;
+}
+
+# CPU seconds a process used, with those of its children that ended and theirs:
+# a test run starts thousands of short ones that no look at `ps` ever sees.
+# Undefined when this system doesn't say.
+my $ticks;
+my $memory_now = 0; # bytes, added up by the same look when `memory` is on
+sub cpu_with_children {
+    my ($pid) = @_;
+    if ($^O eq 'darwin') {
+        # proc_pid_rusage, version 1: after a 16-byte id, words 0 and 1 are its
+        # own user and system time, word 7 its memory (what Activity Monitor
+        # shows), words 10 and 11 the times of its ended children.
+        $ticks //= (`sysctl -n hw.tbfrequency 2>/dev/null` || 0) + 0;
+        return undef unless $ticks > 0;
+        my $info = "\0" x 512;
+        return undef unless eval { syscall(336, 9, $pid + 0, 1, 0, $info, 0) == 0 };
+        my @words = unpack('x16 Q12', $info);
+        $memory_now += $words[7] if $memory;
+        return ($words[0] + $words[1] + $words[10] + $words[11]) / $ticks;
+    }
+    open(my $fh, '<', "/proc/$pid/stat") or return undef;
+    my $line = <$fh> // '';
+    $line =~ s/^.*\) //;
+    my @words = split / /, $line;
+    $ticks //= POSIX::sysconf(&POSIX::_SC_CLK_TCK) || 100;
+    $memory_now += $words[21] * (POSIX::sysconf(&POSIX::_SC_PAGESIZE) || 4096) if $memory && @words > 21;
+    return @words > 14 ? ($words[11] + $words[12] + $words[13] + $words[14]) / $ticks : undef;
+}
+
+# CPU seconds used by these processes since the last call, given the figures
+# from then. A process that ended passed its time up to the nearest one still
+# there; with none of these left above it, its time is in neither figure.
+sub spent {
+    my ($all, $mine, $last) = @_;
+    my ($sum, %now) = (0);
+    for my $pid (keys %$mine) {
+        $now{$pid} = [$all->{$pid}[0], cpu_with_children($pid) // $all->{$pid}[1]];
+        $sum += $now{$pid}[1];
+    }
+    for my $pid (keys %$last) {
+        my $holder = $pid;
+        $holder = $last->{$holder}[0] while $last->{$holder} && !$now{$holder};
+        $sum -= $last->{$pid}[1] if $now{$holder};
+    }
+    return ($sum < 0 ? 0 : $sum, \%now);
+}
+
+# CPU seconds the job used since the last call; the first call only looks.
+my ($seen, $servers_seen);
+sub cpu_since {
+    my $all = processes();
+    my $mine = below($all, @watch, keys %{ $seen // {} });
+    delete @$mine{ keys %{ below($all, $$) } };
+    # sccache compiles in a server of its own, for every job at once: this
+    # job's part of that is its part of the clients waiting on it.
+    my @sccache = grep { $all->{$_}[2] =~ m{(?:^|/)sccache$} } keys %$all;
+    my @clients = grep { $all->{$_}[0] != 1 } @sccache;
+    my $waiting = grep { $mine->{$_} } @clients;
+    my $servers = below($all, grep { $all->{$_}[0] == 1 } @sccache);
+    delete @$servers{ keys %$mine };
+    my $first = !$seen;
+    $memory_now = 0;
+    (my $used, $seen) = spent($all, $mine, $seen // {});
+    $most_memory = $memory_now if $memory_now > $most_memory;
+    (my $compiled, $servers_seen) = spent($all, $servers, $servers_seen // {});
+    return 0 if $first;
+    return $used + ($waiting ? $compiled * $waiting / @clients : 0);
+}
+
+# Lowers the priority of the job and all it already started; never raises one.
+sub lower_priority {
+    return unless $nice > 0;
+    my $tree = $command eq 'run' ? { $$ => 1 } : below(processes(), @watch);
+    for my $pid (keys %$tree) {
+        local $! = 0;
+        my $now = getpriority(0, $pid);
+        setpriority(0, $pid, $nice) if !$! && $now < $nice;
+    }
+}
+
+# How the job ends, on macOS: a kqueue tells the exit status of any process of
+# this user's, not only of a child. Asked for when the job starts.
+my $exits;
+sub watch_exits {
+    return unless $^O eq 'darwin';
+    # A new kqueue isn't kept by a forked process: call this in the holder.
+    my $kq = eval { syscall(362) } // -1;
+    return if $kq < 0;
+    # struct kevent: pid, EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_EXITSTATUS.
+    for my $pid (@watch) { eval { syscall(363, $kq, pack('QsSLqQ', $pid, -5, 1, 0x84000000, 0, 0), 1, 0, 0, 0) } }
+    $exits = $kq;
+}
+# 'passed', 'failed' or 'stopped'; '' when the system didn't say.
+sub how_it_ended {
+    return '' unless defined $exits;
+    my %status;
+    # Without waiting: a zero timeout. In a variable, as syscall refuses a constant.
+    my $no_time = pack('qq', 0, 0);
+    for (@watch) {
+        my $event = "\0" x 32;
+        last unless (eval { syscall(363, $exits, 0, 0, $event, 1, $no_time) } // -1) == 1;
+        my ($pid, undef, $flags, undef, $data) = unpack('QsSLqQ', $event);
+        $status{$pid} = $data & 0xffff unless $flags & 0x4000; # EV_ERROR
+    }
+    my ($pid) = grep { defined $status{$_} } @watch or return '';
+    my ($signal, $code) = ($status{$pid} & 127, $status{$pid} >> 8);
+    return 'stopped' if $code == 130 || $code == 143 || grep { $signal == $_ } 1, 2, 9, 15;
+    return $signal || $code ? 'failed' : 'passed';
+}
+
+# Tells the session that started the job why it ends: at the end of what the job, or
+# what started it, writes its errors to, when that is a file opened for appending.
+# Not further up than the shell the session started.
+sub tell_session {
+    my ($all, $text) = @_;
+    my ($lsof) = grep { -x } '/usr/sbin/lsof', '/usr/bin/lsof' or return;
+    my $pid = $watch[0];
+    for (1 .. 8) {
+        last if !$all->{$pid} || $pid <= 1 || basename($all->{$pid}[2]) =~ /^claude$/i;
+        open(my $in, '-|', $lsof, '-a', '-p', $pid, '-d', '2', '+fg', '-FtGn') or return;
+        my $said = join('', <$in>);
+        close $in;
+        if ($said =~ /^tREG$/m && $said =~ /^G0x([0-9a-f]+)/m && hex($1) & 8 && $said =~ /^n(\/.+)$/m) {
+            open(my $out, '>>', $1) or return;
+            print {$out} "\n$text";
+            close $out;
+            return;
+        }
+        $pid = $all->{$pid}[0];
+    }
+}
+
+# Ends the job and everything below it, when a person asked for that: those that are
+# still there after 10 seconds without a chance to clean up.
+sub stop_if_asked {
+    return if $stopped || !unlink("$dir/.stop-$id");
+    $stopped = 1;
+    stopped_by_person();
+    my $all = processes();
+    my $tree = below($all, @watch);
+    delete @$tree{ keys %{ below($all, $$) } };
+    tell_session($all, stopped_text(time));
+    kill('TERM', keys %$tree);
+    my $until = time + 10;
+    while (1) {
+        select(undef, undef, undef, 0.2);
+        my $now = processes();
+        # The same program with that number, and what it started since.
+        my @left = grep { $now->{$_} && $now->{$_}[2] eq $all->{$_}[2] && $now->{$_}[1] >= $all->{$_}[1] } keys %$tree;
+        last unless @left;
+        if (time > $until) {
+            my $rest = below($now, @left);
+            delete @$rest{ keys %{ below($now, $$) } };
+            kill('KILL', keys %$rest);
+            last;
+        }
+    }
+}
+
+# Until the job ends: measures it and notes in use-<slot> what it uses now.
+# Returns its cores on average, or undef when it was too short to say, and then
+# what was seen of it: at least 1.
+sub follow {
+    my ($slot, $id) = @_;
+    my ($began, $last, $total) = (time, time, 0);
+    my @recent;
+    my $on = $measure > 0 && $command ne 'lock';
+    cpu_since() if $on;
+    while (job_alive()) {
+        sleep 1;
+        stop_if_asked() if $command ne 'lock';
+        next if !$on || time - $last < $measure;
+        my $used = cpu_since();
+        my $now = time;
+        $total += $used;
+        push @recent, $used / ($now - $last);
+        shift @recent if @recent > 3;
+        $last = $now;
+        my $use = 0;
+        $use += $_ / @recent for @recent;
+        if (open(my $fh, '>', "$dir/use-$slot.new")) {
+            printf {$fh} "%s %.1f\n", $id, $use;
+            close $fh;
+            rename("$dir/use-$slot.new", "$dir/use-$slot");
+        }
+    }
+    return $ENV{COREQUEUE_TEST_USED} if defined $ENV{COREQUEUE_TEST_USED};
+    my $average = $last > $began ? $total / ($last - $began) : 0;
+    return $average if $average > 0 && $last - $began >= ($ENV{COREQUEUE_TEST_MIN_RUN} // 20);
+    return (undef, $average > 1 ? $average : 1);
+}
+
+sub try_slots {
+    for my $i (1 .. $slots) {
+        open(my $fh, '>>', path_of($i)) or die "corequeue: can't open ${\path_of($i)}: $!\n";
+        next unless flock($fh, LOCK_EX | LOCK_NB);
+        return ($fh, $i);
+    }
+    return;
+}
+
+# Whether this job has room now: '' yes, else what it waits for. @ahead are the
+# tickets before it. The first in line may start with less than it wants; a
+# job behind it only when it fits whole and none before it could start.
+sub room {
+    my ($jobs, @ahead) = @_;
+    return 'quiet' if grep { $_->{alone} } @$jobs;
+    return @ahead ? 'turn' : @$jobs ? 'alone' : '' if $alone;
+    return 'slot' if @$jobs >= $slots;
+    if (@ahead) {
+        return 'turn' unless $budget_set > 0 && $overtake > 0 && @$jobs;
+        my $left = budget() - cores_used(@$jobs);
+        for my $name (@ahead) {
+            my ($since) = $name =~ /^([0-9.]+)-/;
+            return 'turn' if time - $since >= $overtake;
+            open(my $fh, '<', "$queue/$name") or return 'turn';
+            my (undef, $more) = <$fh>;
+            my ($theirs) = ($more // '') =~ /^cores=([0-9.]+)/ or return 'turn';
+            return 'turn' if $left + 0.01 >= $theirs * $squeeze;
+        }
+        return $left + 0.01 >= $want ? '' : 'turn';
+    }
+    return '' if $budget_set <= 0 || !@$jobs;
+    return budget() - cores_used(@$jobs) + 0.01 >= $want * $squeeze ? '' : 'cores';
+}
+
+# Whether this job is known to be short, from the latest finished jobs. One that
+# failed or was stopped counts only when it took long: it might have gone on.
+sub known_short {
+    return 0 unless $fast > 0 && $budget_set > 0 && $command ne 'lock' && !$alone;
+    open(my $fh, '<', "$dir/done.tsv") or return 0;
+    my @long;
+    while (<$fh>) {
+        my @c = split /\t/;
+        next unless @c > 10 && $c[0] =~ /^[0-9]+$/ && $c[1] =~ /^[0-9]+$/;
+        chomp $c[10];
+        next unless "$c[10] / " . ($c[3] =~ /^.*? \((.*)\)$/ ? $1 : $c[3]) eq $key;
+        my $long = $c[1] - $c[0] > $fast ? 1 : 0;
+        push @long, $long if $long || $c[7] eq 'passed';
+    }
+    splice(@long, 0, -10) if @long > 10;
+    my $over = grep { $_ } @long;
+    return @long >= 3 && $over * 10 <= @long;
+}
+
+# Whether this job may start now by the fast lane. @ahead are the tickets before it.
+sub lane {
+    my ($jobs, @ahead) = @_;
+    return 0 if !$short || defined $kept_place || @$jobs >= $slots || grep { $_->{alone} || $_->{fast} } @$jobs;
+    # A time before 2001: somebody put that one first.
+    return !grep { /^([0-9.]+)-/ && $1 < 1e9 || wants_alone($_) } @ahead;
+}
+
+# The tickets before this one.
+sub ahead {
+    my @ahead;
+    for (@_) { last if $_ eq $ticket; push @ahead, $_ }
+    return @ahead;
+}
+
+$short = known_short();
+while (1) {
+    move_if_asked();
+    if (stamp_of() ne $config_stamp) {
+        read_config();
+        use_settings();
+        $budget_at = 0;
+        $want = expected($key) if $budget_set > 0;
+        $short = known_short();
+    }
+    my @queue = tickets();
+    my $first = !@queue || $queue[0] eq $ticket;
+    my @ahead = ahead(@queue);
+    my @jobs = jobs();
+    my $reason = defined $kept_place ? 'hold' : room(\@jobs, @ahead);
+    my $load = $first ? load1() : 0;
+    my $lane = $reason ne '' && lane(\@jobs, @ahead);
+    if ($reason eq '' || $lane) {
+        my @held = @jobs;
+        my $waited = time - $started;
+        $load = load1();
+        my ($gap_left, $busy) = (0, 0);
+        # No gap when the computer is well under the limit: it exists so a job
+        # that just started shows in the load average, and it would only
+        # delay a job that has the room.
+        if (@held && $load_limit > 0 && $admit_gap > 0 && $load >= $load_limit / 2) {
+            my @st = stat("$dir/admitted");
+            $gap_left = @st ? $admit_gap - (time - $st[9]) : 0;
+        }
+        if (!$lane && $load_limit > 0 && @held && $waited < $load_max && ($load > $load_limit || $gap_left > 0)
+            && !($load > $load_limit && $gap_left <= 0 && idle_enough())) {
+            # A job that would run alone never waits for the load: there is
+            # nothing of ours to wait for. A load over the limit does not hold
+            # a job back while the CPU is measured idle (idle_enough).
+            $reason = $load > $load_limit ? 'load' : 'gap';
+            $busy = 1;
+            $lane = lane(\@jobs, @ahead);
+        }
+        if ($reason eq '' || $lane) {
+            # One at a time from here, or two waiters could both take the last
+            # room: look again, take a slot and write down what it counts for.
+            open(my $door, '>>', "$dir/admit.lock") or die "corequeue: can't open $dir/admit.lock: $!\n";
+            flock($door, LOCK_EX) or die "corequeue: can't lock $dir/admit.lock: $!\n";
+            @held = jobs();
+            my @before = ahead(tickets());
+            $reason = room(\@held, @before);
+            # Only a job that wasn't held back by a busy computer starts on room alone.
+            my $by_lane = $lane && lane(\@held, @before);
+            my ($fh, $slot) = $by_lane || ($reason eq '' && !$lane && !$busy) ? try_slots() : ();
+            unless ($fh) {
+                close $door;
+                select(undef, undef, undef, 0.5 + rand());
+                next;
+            }
+            print STDERR sprintf("The load average (%.1f) is over %s, but the CPU is %d%% idle: starting.\n", $load, $load_limit, $idle_pct)
+              if !$lane && $load > $load_limit && defined $idle_pct && @held;
+            count_wait('');
+            # Ours: say whose it is, for those waiting and for `list`.
+            truncate($fh, 0);
+            my $used = cores_used(@held);
+            my $given = given(scalar(@held), $used);
+            if ($lane) {
+                my $usual = int($want + 0.5) || 1;
+                $given = $usual if $given < $usual;
+            }
+            my $counts = $want;
+            if ($budget_set > 0) {
+                my $left = @held ? budget() - $used : budget();
+                $counts = $left if $counts > $left && !$lane;
+            }
+            # The whole computer: that keeps out jobs that already waited when
+            # corequeue was updated and don't know about running alone.
+            $counts = cores() if $alone;
+            printf {$fh} "%s\ncores=%.1f given=%d id=%s pids=%s%s\n%s\n%s\n", $label, $counts, $given, $id, join(',', @watch), $lane ? ' fast=1' : '', $can_stop ? $about =~ s/ project=/ can=stop project=/r : $about, $work;
+            $fh->flush;
+            unlink "$dir/use-$slot";
+            # A short one doesn't make the next job wait to see the load.
+            if (!$lane && open(my $mark, '>', "$dir/admitted")) { close $mark }
+            leave_queue();
+            close $door;
+            lower_priority();
+            if (!tickets()) { write_status(status_text(load1())) }
+            my $holder = fork;
+            die "corequeue: can't start the slot's holder: $!\n" unless defined $holder;
+            # The lock stays with the holder's copy; `run` must not pass this one on.
+            if ($holder) { close $fh; go(time - $started, $given); exit 0 }
+            setsid();
+            # Everything inherited goes, but the lock: the job's output, and any
+            # pipe the caller waits on.
+            my $keep = fileno($fh);
+            for my $fd (0 .. 255) { POSIX::close($fd) unless $fd == $keep }
+            open(STDIN, '<', '/dev/null');
+            open(STDOUT, '>', '/dev/null');
+            open(STDERR, '>', '/dev/null');
+            my $began = time;
+            watch_exits();
+            my ($cores, $seen) = follow($slot, $id);
+            my $end = $stopped ? 'stopped' : how_it_ended();
+            log_done($began, $began - $started, $cores, $given, $end);
+            # One that failed or was stopped might have gone on for long.
+            learn($seen, 'short.tsv') if !defined $cores && $end eq 'passed' && time - $began < ($ENV{COREQUEUE_TEST_MIN_RUN} // 20) && !read_costs()->{$key};
+            if (defined $cores) {
+                # It used most of what it got, and could have got more: that
+                # doesn't show it needs less than before.
+                my $known = $fixed_cost{$key} || read_costs()->{$key};
+                $cores = $want if $known && $given < given(0, 0) && $cores < $want && $cores >= 0.7 * $given;
+                learn($cores);
+            }
+            else { learn(undef) }
+            _exit(0);
+        }
+    }
+    count_wait($reason);
+    # The job was stopped while it waited: nothing to wait for.
+    unless (job_alive()) {
+        leave_queue();
+        write_status(status_text(load1())) if !tickets();
+        exit 130;
+    }
+    my @held = map { name_of($_->{label}) } @jobs;
+    my $names = join(', ', @held);
+    my $ahead = @ahead;
+    my ($text, $why);
+    if ($reason eq 'load') {
+        if (time - $last_report >= 10) {
+            ($cpu_line, $warning) = cpu_report($load);
+            $last_report = time;
+        }
+        my $mine = '';
+        # Only our own jobs: say so, name no app.
+        $mine = ' (waiting for ' . scalar(@held) . ' other dev job' . (@held == 1 ? '' : 's') . ')' if $warning eq '' && @held;
+        $text = "Waiting for the computer to be less busy before $what$mine ($cpu_line; at most "
+          . int($load_max) . "s)...";
+        $text .= "\n$warning" if $warning ne '';
+        $why = $warning =~ /^Builds are waiting: (.*?)[;.] / ? "the computer is busy: $1" : 'the computer is busy';
+    } elsif ($reason eq 'cores') {
+        $text = sprintf('Waiting for cores: this job uses about %s, and %s of %s are in use (%s)...',
+            tidy($want), tidy(cores_used(@jobs)), tidy(budget()), $names);
+        $why = sprintf('needs %s, %s free', cores_text($want), tidy(max_zero(budget() - cores_used(@jobs))));
+    } elsif ($reason eq 'hold') {
+        $text = 'On hold: the person at this computer lets the other jobs go first. It goes on when they press Resume in the queue\'s menu; just wait.';
+        $why = 'on hold, others go first';
+    } elsif ($reason eq 'alone') {
+        $text = sprintf('This job runs alone: waiting for %d running job(s) to end (%s)...', scalar(@held), $names);
+        $why = 'runs alone, after the ' . (@held == 1 ? 'job' : scalar(@held) . ' jobs') . ' running now';
+    } elsif ($reason eq 'quiet') {
+        $text = "Waiting for a job that runs alone ($names)...";
+        $why = 'a job is running alone';
+    } elsif ($reason eq 'gap') {
+        $text = "Waiting a few seconds after the last job started, so the load shows it...";
+        $why = 'starts in a few seconds';
+    } elsif ($reason eq 'turn') {
+        $text = "Waiting for $what: $ahead job(s) ahead in the queue ($names in use)...";
+        $why = $ahead == 1 ? 'one job is ahead of it' : "$ahead jobs are ahead of it";
+        $why .= ', one runs alone' if grep { wants_alone($_) } @ahead;
+    } else {
+        $text = sprintf('Waiting for %s (%d in use: %s)...', $what, scalar(@held), $names);
+        $why = @held == 1 ? 'one job at a time' : scalar(@held) . ' jobs run already, the most at once';
+    }
+    note_why($why);
+    # The first in line keeps the status file current for the orchestrating session.
+    if ($first && time - $last_status >= 5) {
+        write_status(status_text($load, $reason eq 'load' ? $cpu_line : undef, $reason eq 'load' ? $warning : ''));
+        $last_status = time;
+    }
+    # Only once builds have really waited: short waits are normal.
+    my $waited_now = time - $started;
+    if ($first && $reason eq 'load' && $warning ne '' && $warning ne $last_warned && $waited_now >= $notify_after) {
+        my $mins = int($waited_now / 60);
+        my $for = $mins >= 1 ? "$mins min" : int($waited_now) . ' s';
+        notify("Builds have waited $for: " . ($warning =~ s/^Builds are waiting: //r));
+        $last_warned = $warning;
+    }
+    # Load figures change every few seconds: say it again when the warning
+    # or the reason changes, or once a minute.
+    my $topic = $reason eq 'load' ? "load:$warning" : $reason eq 'cores' ? "cores:$names" : $text;
+    if ($topic ne $said || time - $last_said >= 60) {
+        print STDERR "$text\n";
+        $said = $topic;
+        $last_said = time;
+    }
+    select(undef, undef, undef, 1 + rand());
+}
