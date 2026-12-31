@@ -4,7 +4,9 @@
 set -eu
 cd "$(dirname "$0")"
 app="build/CoreQueue.app/Contents"
-mkdir -p "$app/MacOS"
+mkdir -p "$app/MacOS" "$app/Resources"
+# icon.svg is the source; icon.icns is made from it, so a build needs no other tools.
+cp icon.icns "$app/Resources/CoreQueue.icns"
 # Top-level code has to be in a file called main.swift when there are more.
 cp QueueBar.swift build/main.swift
 version=$(sed -n "s/^my \$version = '\(.*\)';$/\1/p" corequeue)
@@ -23,6 +25,7 @@ cat >"$app/Info.plist" <<P
 <key>CFBundleIdentifier</key><string>app.dols.corequeue</string>
 <key>CFBundleName</key><string>CoreQueue</string>
 <key>CFBundleExecutable</key><string>CoreQueue</string>
+<key>CFBundleIconFile</key><string>CoreQueue</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
