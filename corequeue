@@ -823,12 +823,18 @@ sub ask {
     close $out;
     rename("$queue/.new-$$", $note) or die "corequeue: can't write in $queue: $!\n";
     my $until = time + 30;
-    select(undef, undef, undef, 0.2) while -e $note && time < $until && grep { /-$pid$/ } tickets();
-    my $unread = unlink $note;
-    my $waits = grep { /-$pid$/ } tickets();
-    die "corequeue: the job didn't answer, so nothing changed\n" if $unread && $waits;
-    # Read, and gone: it did what it was asked, and then maybe started.
-    die "corequeue: it isn't waiting any more\n" if $unread;
+    while (1) {
+        select(undef, undef, undef, 0.2) while -e $note && time < $until && grep { /-$pid$/ } tickets();
+        # Behind the door, where it does what a note says: a look from outside can
+        # miss its ticket while that gets another name, or come before it is done.
+        open(my $door, '>>', "$dir/admit.lock") or die "corequeue: can't open $dir/admit.lock: $!\n";
+        flock($door, LOCK_EX) or die "corequeue: can't lock $dir/admit.lock: $!\n";
+        return unless -e $note; # read: it did what it was asked, and then maybe started
+        my $waits = grep { /-$pid$/ } tickets();
+        next if $waits && time < $until;
+        unlink $note;
+        die $waits ? "corequeue: the job didn't answer, so nothing changed\n" : "corequeue: it isn't waiting any more\n";
+    }
 }
 if ($command =~ /^(?:next|back|before|last|hold|resume)$/) {
     my $two = $command eq 'before' ? 1 : 0;
@@ -1033,19 +1039,21 @@ sub place_between {
 # ticket has no name.
 my $kept_place; # while on hold: the place it gets back
 sub move_if_asked {
-    open(my $note, '<', "$queue/.move-$ticket") or return;
+    return unless -e "$queue/.move-$ticket";
+    open(my $door, '>>', "$dir/admit.lock") or return;
+    flock($door, LOCK_EX) or return;
+    open(my $note, '<', "$queue/.move-$ticket") or return; # taken back meanwhile
     my $where = <$note> // '';
     chomp $where;
     if ($where eq 'stop') {
         my $now = time;
         stopped_by_person();
         leave_queue();
+        close $door;
         write_status(status_text(load1())) if !tickets();
         print STDERR stopped_text($now);
         exit 130;
     }
-    open(my $door, '>>', "$dir/admit.lock") or return;
-    flock($door, LOCK_EX) or return;
     my $new = $kept_place // $ticket;
     my @line = grep { $_ ne $ticket && !on_hold($_) } tickets();
     my @times = map { /^([0-9.]+)-/ ? $1 : () } @line;
