@@ -187,7 +187,7 @@ use File::Path qw(make_path);
 use POSIX qw(setsid _exit);
 use Time::HiRes qw(time);
 
-my $version = '1.0.0';
+my $version = '1.0.1';
 my $usage = "usage: corequeue <command>; corequeue help lists them\n";
 my $help = <<'HELP';
 corequeue: heavy jobs from every project on this computer take turns.
